@@ -1,13 +1,11 @@
-use bytes::Bytes;
 #[cfg(any(feature = "lz4", feature = "zstd"))]
 use hyper::header::ACCEPT_ENCODING;
 use hyper::{
     Method, Request,
-    header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderValue, TRANSFER_ENCODING},
+    header::{CONTENT_LENGTH, HeaderValue},
 };
-use rand::distr::{Alphanumeric, SampleString};
 use serde::Serialize;
-use std::fmt::Display;
+use std::{collections::HashSet, fmt::Display};
 use tracing::Instrument;
 use url::Url;
 
@@ -22,16 +20,21 @@ use crate::{
     sql::{Bind, SqlBuilder, ser},
 };
 
+mod external_table;
+mod multipart;
+
 pub use crate::cursors::{BytesCursor, NativeCursor, RowCursor};
 use crate::headers::with_authentication;
 use crate::settings;
 use crate::settings::CLIENT_PROTOCOL_VERSION;
+pub use external_table::{ExternalTable, ExternalTableSchema};
 
 #[must_use]
 #[derive(Clone)]
 pub struct Query {
     client: Client,
     sql: SqlBuilder,
+    external_tables: Vec<ExternalTable>,
 }
 
 impl Query {
@@ -39,6 +42,7 @@ impl Query {
         Self {
             client: client.clone(),
             sql: SqlBuilder::new(template),
+            external_tables: Vec::new(),
         }
     }
 
@@ -46,6 +50,7 @@ impl Query {
         Self {
             client: client.clone(),
             sql: SqlBuilder::raw(query),
+            external_tables: Vec::new(),
         }
     }
 
@@ -70,6 +75,15 @@ impl Query {
     #[track_caller]
     pub fn bind(mut self, value: impl Bind) -> Self {
         self.sql.bind_arg(value);
+        self
+    }
+
+    /// Uploads a temporary table for this query.
+    ///
+    /// Tables are available by name during the query. Use distinct table names when uploading
+    /// more than one. ClickHouse reads each table with its declared schema and input format.
+    pub fn with_external_table(mut self, table: ExternalTable) -> Self {
+        self.external_tables.push(table);
         self
     }
 
@@ -273,12 +287,34 @@ impl Query {
 
         pairs.extend_pairs(self.client.roles.iter().map(|role| (settings::ROLE, role)));
 
-        drop(pairs);
+        if !self.external_tables.is_empty() {
+            let mut table_names = HashSet::new();
+            for table in &self.external_tables {
+                let name = table.name();
+                if name.is_empty() || name.chars().any(char::is_control) {
+                    return Err(multipart::invalid_params(format!(
+                        "invalid ClickHouse external table name: {name:?}"
+                    )));
+                }
+                if !table_names.insert(name) {
+                    return Err(multipart::invalid_params(format!(
+                        "duplicate ClickHouse external table name: {name:?}"
+                    )));
+                }
+                for (key, value) in table.settings() {
+                    if self.client.settings.contains_key(&key) {
+                        return Err(multipart::invalid_params(format!(
+                            "ClickHouse setting {key:?} conflicts with an external table"
+                        )));
+                    }
+                    if let Some(value) = value {
+                        pairs.append_pair(&key, value);
+                    }
+                }
+            }
+        }
 
-        let multipart = (!parameters.is_empty())
-            .then(|| multipart_query_body(&query, &parameters))
-            .transpose()
-            .inspect_err(|err| err.record_in_current_span("invalid params in query"))?;
+        drop(pairs);
 
         let mut builder = Request::builder().method(Method::POST).uri(url.as_str());
 
@@ -305,21 +341,12 @@ impl Query {
         );
         builder = with_authentication(builder, &self.client.authentication);
 
-        let body = if let Some(multipart) = multipart {
-            // The client controls headers that frame this body. `headers_mut()` is
-            // `None` if a caller-provided header has already invalidated the builder;
-            // leave that error intact for `builder.body()` below.
-            if let Some(headers) = builder.headers_mut() {
-                headers.remove(CONTENT_LENGTH);
-                headers.remove(TRANSFER_ENCODING);
-                headers.insert(CONTENT_TYPE, multipart.content_type);
-            }
-
-            RequestBody::full(multipart.body)
-        } else {
-            // Retain the raw SQL request format for parameter-free queries.
+        let body = if parameters.is_empty() && self.external_tables.is_empty() {
             builder = builder.header(CONTENT_LENGTH, query.len().to_string());
             RequestBody::full(query)
+        } else {
+            multipart::build_body(&mut builder, query, &parameters, self.external_tables)
+                .inspect_err(|err| err.record_in_current_span("invalid params in query"))?
         };
 
         let request = builder.body(body).map_err(|err| {
@@ -493,217 +520,16 @@ mod tests {
     }
 }
 
-const MULTIPART_BOUNDARY_PREFIX: &str = "clickhouse-rs-boundary-";
-
-struct MultipartQueryBody {
-    body: Bytes,
-    content_type: HeaderValue,
-}
-
-fn multipart_query_body(query: &str, parameters: &[(&str, &str)]) -> Result<MultipartQueryBody> {
-    for (field_name, _) in parameters {
-        if !is_valid_parameter_field_name(field_name) {
-            return Err(invalid_params(format!(
-                "invalid ClickHouse query parameter name: {field_name:?}"
-            )));
-        }
-    }
-
-    let suffix = Alphanumeric.sample_string(&mut rand::rng(), 16);
-    let boundary = format!("{MULTIPART_BOUNDARY_PREFIX}{suffix}");
-    let fields = std::iter::once(("query", query)).chain(parameters.iter().copied());
-    // Include each field's boundary, header and trailing CRLF, plus the closing boundary.
-    let field_overhead =
-        boundary.len() + b"--\r\nContent-Disposition: form-data; name=\"\"\r\n\r\n\r\n".len();
-    let body_capacity = fields.clone().fold(
-        boundary.len() + b"----\r\n".len(),
-        |capacity, (name, value)| {
-            capacity
-                .saturating_add(field_overhead)
-                .saturating_add(name.len())
-                .saturating_add(value.len())
-        },
-    );
-    let mut body = Vec::with_capacity(body_capacity);
-
-    for (name, value) in fields {
-        append_multipart_field(&mut body, &boundary, name, value)?;
-    }
-    body.extend_from_slice(b"--");
-    body.extend_from_slice(boundary.as_bytes());
-    body.extend_from_slice(b"--\r\n");
-    debug_assert_eq!(body.len(), body_capacity);
-
-    let content_type = format!("multipart/form-data; boundary={boundary}");
-    let content_type = HeaderValue::from_str(&content_type).unwrap_or_else(|err| {
-        panic!(
-            "BUG: generated invalid `Content-Type` header for request ({err:?}): {content_type:?}"
-        )
-    });
-
-    Ok(MultipartQueryBody {
-        body: Bytes::from(body),
-        content_type,
-    })
-}
-
-fn is_valid_parameter_field_name(field_name: &str) -> bool {
-    let Some(name) = field_name.strip_prefix("param_") else {
-        return false;
-    };
-    let mut chars = name.bytes();
-    matches!(chars.next(), Some(b'a'..=b'z' | b'A'..=b'Z' | b'_'))
-        && chars.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-}
-
-fn append_multipart_field(
-    body: &mut Vec<u8>,
-    boundary: &str,
-    name: &str,
-    value: &str,
-) -> Result<()> {
-    if value.contains(boundary) {
-        return Err(invalid_params(format!(
-            "multipart boundary occurs in field {name:?}"
-        )));
-    }
-
-    body.extend_from_slice(b"--");
-    body.extend_from_slice(boundary.as_bytes());
-    body.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
-    body.extend_from_slice(name.as_bytes());
-    body.extend_from_slice(b"\"\r\n\r\n");
-    body.extend_from_slice(value.as_bytes());
-    body.extend_from_slice(b"\r\n");
-    Ok(())
-}
-
-fn invalid_params(message: impl Into<String>) -> Error {
-    Error::InvalidParams(Box::new(std::io::Error::new(
-        std::io::ErrorKind::InvalidInput,
-        message.into(),
-    )))
-}
-
-#[cfg(test)]
-mod multipart_tests {
-    use super::*;
-
-    fn boundary(multipart: &MultipartQueryBody) -> &str {
-        multipart
-            .content_type
-            .to_str()
-            .unwrap()
-            .strip_prefix("multipart/form-data; boundary=")
-            .unwrap()
-    }
-
-    #[test]
-    fn post_query_params_multipart_body() {
-        let query = "SELECT {a: String}";
-        let parameters = [("param_z", "last"), ("param_a", "first")];
-
-        let multipart = multipart_query_body(query, &parameters).unwrap();
-        let boundary = boundary(&multipart);
-        let expected = format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"query\"\r\n\r\n{query}\r\n\
-             --{boundary}\r\nContent-Disposition: form-data; name=\"param_z\"\r\n\r\nlast\r\n\
-             --{boundary}\r\nContent-Disposition: form-data; name=\"param_a\"\r\n\r\nfirst\r\n\
-             --{boundary}--\r\n"
-        );
-
-        assert_eq!(multipart.body, expected);
-    }
-
-    #[test]
-    fn post_query_params_random_boundary() {
-        let parameters = [("param_value", "value")];
-        let first = multipart_query_body("SELECT {value: String}", &parameters).unwrap();
-        let second = multipart_query_body("SELECT {value: String}", &parameters).unwrap();
-        assert_ne!(first.content_type, second.content_type);
-
-        for multipart in [first, second] {
-            let suffix = boundary(&multipart)
-                .strip_prefix(MULTIPART_BOUNDARY_PREFIX)
-                .unwrap();
-            assert_eq!(suffix.len(), 16);
-            assert!(suffix.bytes().all(|byte| byte.is_ascii_alphanumeric()));
-        }
-    }
-
-    #[test]
-    fn post_query_params_boundary_collisions() {
-        let boundary = format!("{MULTIPART_BOUNDARY_PREFIX}0123456789abcdef");
-        for name in ["query", "param_value"] {
-            for value in [
-                boundary.clone(),
-                format!("--{boundary}at-the-start"),
-                format!("before\r\n--{boundary}after"),
-                format!("before\n--{boundary}after"),
-                format!("before{boundary}after"),
-            ] {
-                let mut body = b"existing field\r\n".to_vec();
-                let original = body.clone();
-                let error = append_multipart_field(&mut body, &boundary, name, &value).unwrap_err();
-                assert!(matches!(error, Error::InvalidParams(_)));
-                assert_eq!(body, original);
-            }
-        }
-    }
-
-    #[test]
-    fn post_query_params_capacity_includes_framing() {
-        for count in [0, 1, 1_000] {
-            let names = (0..count)
-                .map(|index| format!("param_p{index}"))
-                .collect::<Vec<_>>();
-            let parameters = names
-                .iter()
-                .enumerate()
-                .map(|(index, name)| (name.as_str(), if index % 2 == 0 { "" } else { "雪" }))
-                .collect::<Vec<_>>();
-            let query = "SELECT 'é'";
-            let multipart = multipart_query_body(query, &parameters).unwrap();
-            let boundary = boundary(&multipart);
-            let mut expected = format!(
-                "--{boundary}\r\nContent-Disposition: form-data; name=\"query\"\r\n\r\n{query}\r\n"
-            );
-            for (name, value) in parameters {
-                expected.push_str(&format!(
-                    "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
-                ));
-            }
-            expected.push_str(&format!("--{boundary}--\r\n"));
-            assert_eq!(multipart.body, expected);
-        }
-    }
-
-    #[test]
-    fn post_query_params_identifier_validation() {
-        for name in ["param_a", "param_A9", "param__"] {
-            assert!(is_valid_parameter_field_name(name), "{name}");
-        }
-        for name in [
-            "param_",
-            "param_9a",
-            "param_a-b",
-            "param_a\nb",
-            "param_a\rb",
-            "param_a\0b",
-            "param_a\"b",
-            "param_a\\b",
-        ] {
-            assert!(!is_valid_parameter_field_name(name), "{name:?}");
-            assert!(multipart_query_body("SELECT 1", &[(name, "value")]).is_err());
-        }
-    }
-}
-
 #[cfg(all(test, feature = "test-util"))]
 mod transport_tests {
+    use bytes::Bytes;
+
     use super::*;
     use crate::test;
-    use hyper::Request;
+    use hyper::{
+        Request,
+        header::{CONTENT_TYPE, TRANSFER_ENCODING},
+    };
 
     fn parse_multipart_fields(request: &Request<Bytes>) -> Vec<(String, Vec<u8>)> {
         let content_type = request

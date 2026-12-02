@@ -262,6 +262,7 @@ mod compression;
 mod cursor_error;
 mod cursor_stats;
 mod database;
+mod external_tables;
 mod fetch_bytes;
 mod fetch_native;
 mod https_errors;

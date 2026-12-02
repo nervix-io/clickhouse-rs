@@ -15,6 +15,7 @@ pub struct RequestBody(Inner);
 
 enum Inner {
     Full(Bytes),
+    Multipart(reqwest::Body),
     Chunked(mpsc::Receiver<Message>),
 }
 
@@ -26,6 +27,10 @@ enum Message {
 impl RequestBody {
     pub(crate) fn full(content: impl Into<Bytes>) -> Self {
         Self(Inner::Full(content.into()))
+    }
+
+    pub(crate) fn multipart(body: reqwest::Body) -> Self {
+        Self(Inner::Multipart(body))
     }
 
     pub(crate) fn chunked() -> (ChunkSender, Self) {
@@ -46,6 +51,7 @@ impl Body for RequestBody {
         match &mut self.get_mut().0 {
             Inner::Full(bytes) if bytes.is_empty() => Poll::Ready(None),
             Inner::Full(bytes) => Poll::Ready(Some(Ok(Frame::data(mem::take(bytes))))),
+            Inner::Multipart(body) => Pin::new(body).poll_frame(cx).map_err(Into::into),
             Inner::Chunked(rx) => match Pin::new(rx).poll_next(cx) {
                 Poll::Ready(Some(Message::Chunk(bytes))) => {
                     Poll::Ready(Some(Ok(Frame::data(bytes))))
@@ -60,6 +66,7 @@ impl Body for RequestBody {
     fn is_end_stream(&self) -> bool {
         match &self.0 {
             Inner::Full(bytes) => bytes.is_empty(),
+            Inner::Multipart(body) => body.is_end_stream(),
             Inner::Chunked(_) => false, // default `Body::is_end_stream()`
         }
     }
@@ -67,6 +74,7 @@ impl Body for RequestBody {
     fn size_hint(&self) -> SizeHint {
         match &self.0 {
             Inner::Full(bytes) => SizeHint::with_exact(bytes.len() as u64),
+            Inner::Multipart(body) => body.size_hint(),
             Inner::Chunked(_) => SizeHint::default(), // default `Body::size_hint()`
         }
     }
