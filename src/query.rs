@@ -1,9 +1,6 @@
 #[cfg(any(feature = "lz4", feature = "zstd"))]
-use hyper::header::ACCEPT_ENCODING;
-use hyper::{
-    Method, Request,
-    header::{CONTENT_LENGTH, HeaderValue},
-};
+use hyper::header::{ACCEPT_ENCODING, HeaderValue};
+use hyper::{Method, Request, header::CONTENT_LENGTH};
 use serde::Serialize;
 use std::{collections::HashSet, fmt::Display};
 use tracing::Instrument;
