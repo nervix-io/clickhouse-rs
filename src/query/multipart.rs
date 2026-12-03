@@ -3,12 +3,13 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
+use bytes::Bytes;
 use hyper::{
     Request,
     header::{CONTENT_LENGTH, CONTENT_TYPE, TRANSFER_ENCODING},
     http::request::Builder,
 };
-use reqwest::multipart::Form;
+use reqwest::multipart::{Form, Part};
 
 use crate::{
     error::{Error, Result},
@@ -33,7 +34,7 @@ pub(super) fn build_body(
     parameters: &[(&str, &str)],
     tables: Vec<ExternalTable>,
 ) -> Result<RequestBody> {
-    let mut form = add_text(Form::new(), "query", query)?;
+    let mut form = add_query(Form::new(), query)?;
     for &(name, value) in parameters {
         if !is_valid_parameter_field_name(name) {
             return Err(invalid_params(format!(
@@ -71,6 +72,44 @@ pub(super) fn build_body(
     Ok(RequestBody::multipart(body))
 }
 
+/// The default of the server's `http_max_field_value_size` setting.
+const MAX_QUERY_FIELD_LEN: usize = 128 * 1024;
+
+fn add_query(mut form: Form, query: String) -> Result<Form> {
+    check_text(&form, "query", &query)?;
+    if query.len() <= MAX_QUERY_FIELD_LEN {
+        return Ok(form.text("query", query));
+    }
+
+    // Split the owned bytes without copying the SQL. Each part still has a known length.
+    let lengths = query_fields(&query).map(str::len).collect::<Vec<_>>();
+    let mut query = Bytes::from(query);
+    for length in lengths {
+        form = form.part("query", Part::stream(query.split_to(length)));
+    }
+    Ok(form)
+}
+
+/// Splits SQL at character boundaries. ClickHouse joins the `query` fields in order.
+fn query_fields(query: &str) -> impl Iterator<Item = &str> {
+    let mut rest = Some(query);
+    std::iter::from_fn(move || {
+        let query = rest?;
+        if query.len() <= MAX_QUERY_FIELD_LEN {
+            rest = None;
+            return Some(query);
+        }
+
+        let mut end = MAX_QUERY_FIELD_LEN;
+        while !query.is_char_boundary(end) {
+            end -= 1;
+        }
+        let (field, tail) = query.split_at(end);
+        rest = Some(tail);
+        Some(field)
+    })
+}
+
 fn is_valid_parameter_field_name(field_name: &str) -> bool {
     let Some(name) = field_name.strip_prefix("param_") else {
         return false;
@@ -82,12 +121,17 @@ fn is_valid_parameter_field_name(field_name: &str) -> bool {
 
 fn add_text(form: Form, name: impl Into<Cow<'static, str>>, value: String) -> Result<Form> {
     let name = name.into();
+    check_text(&form, &name, &value)?;
+    Ok(form.text(name, value))
+}
+
+fn check_text(form: &Form, name: &str, value: &str) -> Result<()> {
     if value.contains(form.boundary()) {
         return Err(invalid_params(format!(
             "multipart boundary occurs in field {name:?}"
         )));
     }
-    Ok(form.text(name, value))
+    Ok(())
 }
 
 pub(super) fn invalid_params(message: impl Into<String>) -> Error {
@@ -99,6 +143,8 @@ pub(super) fn invalid_params(message: impl Into<String>) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use http_body_util::BodyExt as _;
+
     use super::*;
 
     #[test]
@@ -113,7 +159,11 @@ mod tests {
             ] {
                 let form = Form::new();
                 let value = format!("{prefix}{}{suffix}", form.boundary());
-                let error = add_text(form, name, value).unwrap_err();
+                let error = if name == "query" {
+                    add_query(form, value).unwrap_err()
+                } else {
+                    add_text(form, name, value).unwrap_err()
+                };
                 assert!(matches!(error, Error::InvalidParams(_)));
             }
         }
@@ -147,8 +197,6 @@ mod tests {
 
     #[tokio::test]
     async fn parameter_forms_preserve_length_and_use_distinct_boundaries() {
-        use http_body_util::BodyExt as _;
-
         let mut first_type = None;
         let names = (0..1_000)
             .map(|index| format!("param_p{index}"))
@@ -180,6 +228,64 @@ mod tests {
             if let Some(previous) = first_type.replace(content_type.clone()) {
                 assert_ne!(previous, content_type);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn post_query_params_large_query_multipart_body() {
+        const MAX: usize = MAX_QUERY_FIELD_LEN;
+        let query = format!("SELECT '{}'", "x".repeat(2 * MAX));
+        let mut builder = Request::builder();
+        let body = build_body(
+            &mut builder,
+            query.clone(),
+            &[("param_a", "first")],
+            Vec::new(),
+        )
+        .unwrap();
+        let headers = builder.headers_ref().unwrap();
+        let boundary = headers[CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .strip_prefix("multipart/form-data; boundary=")
+            .unwrap();
+        let length: usize = headers[CONTENT_LENGTH].to_str().unwrap().parse().unwrap();
+        let body = body.collect().await.unwrap().to_bytes();
+        let mut expected = String::new();
+        for field in [&query[..MAX], &query[MAX..2 * MAX], &query[2 * MAX..]] {
+            expected.push_str(&format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"query\"\r\n\r\n{field}\r\n"
+            ));
+        }
+        expected.push_str(&format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"param_a\"\r\n\r\nfirst\r\n\
+             --{boundary}--\r\n"
+        ));
+
+        assert_eq!(length, body.len());
+        assert_eq!(body, expected.as_bytes());
+    }
+
+    #[test]
+    fn post_query_params_query_fields() {
+        const MAX: usize = MAX_QUERY_FIELD_LEN;
+        let x = |len| "x".repeat(len);
+        for (query, field_lens) in [
+            (String::new(), vec![0]),
+            ("SELECT 1".to_owned(), vec![8]),
+            (x(MAX), vec![MAX]),
+            (x(MAX + 1), vec![MAX, 1]),
+            (x(3 * MAX), vec![MAX, MAX, MAX]),
+            (format!("{}😀", x(MAX - 4)), vec![MAX]),
+            (format!("{}😀", x(MAX - 3)), vec![MAX - 3, 4]),
+            (format!("{}😀", x(MAX - 2)), vec![MAX - 2, 4]),
+            (format!("{}😀", x(MAX - 1)), vec![MAX - 1, 4]),
+            (format!("{}😀{}", x(MAX - 1), x(MAX)), vec![MAX - 1, MAX, 4]),
+        ] {
+            let fields = query_fields(&query).collect::<Vec<_>>();
+            let lens = fields.iter().map(|field| field.len()).collect::<Vec<_>>();
+            assert_eq!(lens, field_lens, "query of {} bytes", query.len());
+            assert_eq!(fields.concat(), query);
         }
     }
 }

@@ -36,6 +36,31 @@ async fn reads_two_tables_with_query_parameters() {
 }
 
 #[tokio::test]
+async fn reads_an_external_table_with_long_parameterized_sql() {
+    let table = ExternalTable::new(
+        "numbers_in",
+        ExternalTableSchema::Types("UInt64".into()),
+        "TabSeparated",
+        Bytes::from_static(b"10\n"),
+    );
+    // The SQL exceeds the server's 128 KiB form-field limit. The first split falls inside
+    // a three-byte character if it does not account for UTF-8.
+    let literal = "雪".repeat(60_000);
+    let sql = format!("SELECT _1 + {{offset: UInt64}}, '{literal}' FROM numbers_in");
+
+    let (value, text) = get_client()
+        .query_raw(&sql)
+        .param("offset", 3_u64)
+        .with_external_table(table)
+        .fetch_one::<(u64, String)>()
+        .await
+        .expect("the server should read the full query and the attached table");
+
+    assert_eq!(value, 13);
+    assert_eq!(text, literal);
+}
+
+#[tokio::test]
 async fn empty_table_exists_only_for_its_query() {
     let client = get_client();
     let count = "SELECT count() FROM empty_input";

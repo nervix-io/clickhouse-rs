@@ -82,6 +82,30 @@ impl Query {
     ///
     /// Tables are available by name during the query. Use distinct table names when uploading
     /// more than one. ClickHouse reads each table with its declared schema and input format.
+    /// The request sends long SQL in multiple form fields of at most 128 KiB each, split at
+    /// character boundaries.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # async fn example(client: clickhouse::Client) -> clickhouse::error::Result<()> {
+    /// use bytes::Bytes;
+    /// use clickhouse::query::{ExternalTable, ExternalTableSchema};
+    ///
+    /// let ids = ExternalTable::new(
+    ///     "input_ids",
+    ///     ExternalTableSchema::Structure("id UInt64".into()),
+    ///     "TabSeparated",
+    ///     Bytes::from_static(b"10\n20\n"),
+    /// );
+    /// let total = client.query("SELECT sum(id) FROM input_ids")
+    ///     .with_external_table(ids)
+    ///     .fetch_one::<u64>()
+    ///     .await?;
+    /// assert_eq!(total, 30);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn with_external_table(mut self, table: ExternalTable) -> Self {
         self.external_tables.push(table);
         self
@@ -437,6 +461,12 @@ impl Query {
     /// `{val: Int32}`. `name` must match the supported bare identifier grammar:
     /// `[A-Za-z_][A-Za-z0-9_]*`. An invalid name returns [`Error::InvalidParams`]
     /// during execution.
+    ///
+    /// A query with parameters is sent as a `multipart/form-data` body. The server
+    /// limits each form field to `http_max_field_value_size` bytes (128 KiB by default).
+    /// The SQL text is split across several fields as needed, so the limit applies
+    /// only to each serialized parameter value. The server takes this setting from its
+    /// default settings profile; setting it per query or per user has no effect.
     pub fn param(mut self, name: &str, value: impl Serialize) -> Self {
         let mut param = String::from("");
         if let Err(err) = ser::write_param(&mut param, &value) {
