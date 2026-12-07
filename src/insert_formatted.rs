@@ -2,13 +2,14 @@ use crate::headers::{with_authentication, with_request_headers};
 use crate::{
     Client, Compression,
     error::{Error, Result},
-    request_body::{ChunkSender, RequestBody},
+    request_body::{ChunkSender, RequestBody, RequestUpload},
     response::Response,
     settings,
 };
 use bytes::{Bytes, BytesMut};
 use hyper::{self, Request};
 use std::ops::ControlFlow;
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::{cmp, future::Future, io, mem, panic, pin::Pin, time::Duration};
 use tokio::io::AsyncWrite;
@@ -50,6 +51,35 @@ pub struct InsertFormatted {
     // Also, `tokio::time::timeout()` significantly increases a future's size.
     sleep: Option<Pin<Box<Sleep>>>,
     span: tracing::Span,
+    upload: Option<Arc<RequestUpload>>,
+}
+
+/// Whether the HTTP client took any bytes of an insert body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadStatus {
+    /// The insert did not supply any body bytes to the HTTP client.
+    NotStarted,
+    /// The HTTP client took the first nonempty body frame. The server may not have received it.
+    Started,
+}
+
+/// Tracks the first nonempty body frame of one formatted insert.
+#[must_use]
+pub struct UploadProgress(Arc<RequestUpload>);
+
+impl UploadProgress {
+    /// Reports the upload status. If the HTTP client has not taken body bytes yet, prevents it
+    /// from taking them later.
+    ///
+    /// Use this after an insert fails to distinguish connection errors that precede an upload
+    /// from errors whose insert outcome may be unknown.
+    pub fn finish(self) -> UploadStatus {
+        if self.0.started_or_cancel() {
+            UploadStatus::Started
+        } else {
+            UploadStatus::NotStarted
+        }
+    }
 }
 
 struct Timeout {
@@ -181,7 +211,25 @@ impl InsertFormatted {
             send_timeout: None,
             end_timeout: None,
             sleep: None,
+            upload: None,
         }
+    }
+
+    /// Tracks when the HTTP client takes the first nonempty body frame.
+    ///
+    /// The tracking handle is separate from the insert so it can report the upload status
+    /// after [`Self::end`] consumes the insert.
+    ///
+    /// # Panics
+    /// If called after the request has started or a tracking handle has already been created.
+    pub fn with_upload_tracking(mut self) -> (Self, UploadProgress) {
+        assert!(
+            self.state.is_not_started() && self.upload.is_none(),
+            "upload tracking must be enabled once, before sending data"
+        );
+        let upload = Arc::new(RequestUpload::default());
+        self.upload = Some(upload.clone());
+        (self, UploadProgress(upload))
     }
 
     /// Sets timeouts for different operations.
@@ -523,7 +571,7 @@ impl InsertFormatted {
         );
         builder = with_authentication(builder, &client.authentication);
 
-        let (sender, body) = RequestBody::chunked();
+        let (sender, body) = RequestBody::chunked(self.upload.take());
 
         let request = builder.body(body).map_err(|err| {
             let err = Error::InvalidParams(Box::new(err));
