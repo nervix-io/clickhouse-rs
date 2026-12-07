@@ -1,14 +1,14 @@
 use crate::{SimpleRow, create_simple_table, fetch_rows};
 use bytes::{Buf, Bytes};
 use clickhouse::error::Error;
-use clickhouse::insert_formatted::InsertFormatted;
+use clickhouse::insert_formatted::{InsertFormatted, UploadStatus};
 use clickhouse::sql::Identifier;
 use clickhouse::{Client, Compression};
 use clickhouse_macros::Row;
 use serde::Deserialize;
 use std::cmp;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
 /// First 1000 records of the [NYC taxi dataset] in `TabSeparated` format.
@@ -185,6 +185,64 @@ async fn insert_end_timeout() {
         matches!(res, Err(Error::TimedOut)),
         "expected `Err(TimedOut)`, got {res:?}"
     );
+}
+
+#[tokio::test]
+async fn upload_tracking_survives_a_timeout_after_the_peer_reads_rows() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (received, witnessed) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (connection, _) = listener.accept().await.unwrap();
+        let mut connection = BufReader::new(connection);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            assert_ne!(connection.read_until(b'\n', &mut line).await.unwrap(), 0);
+            if line == b"upload witness\n" {
+                break;
+            }
+        }
+        received.send(()).unwrap();
+        // Keep the connection open without replying to the insert.
+        std::future::pending::<()>().await;
+    });
+
+    let client = Client::default()
+        .with_url(format!("http://{addr}"))
+        .with_compression(Compression::None);
+    let (mut insert, upload) = client
+        .insert_formatted_with("INSERT INTO probe FORMAT TabSeparated")
+        .with_timeouts(None, Some(Duration::from_millis(100)))
+        .with_upload_tracking();
+    insert
+        .send(Bytes::from_static(b"upload witness\n"))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), witnessed)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(matches!(insert.end().await, Err(Error::TimedOut)));
+    assert_eq!(upload.finish(), UploadStatus::Started);
+    server.abort();
+}
+
+#[tokio::test]
+async fn upload_tracking_reports_a_connection_refusal_before_upload() {
+    let client = Client::default().with_url("http://127.0.0.1:0");
+    let (mut insert, upload) = client
+        .insert_formatted_with("INSERT INTO probe FORMAT TabSeparated")
+        .with_timeouts(None, Some(Duration::from_secs(10)))
+        .with_upload_tracking();
+    let result = match insert.send(Bytes::from_static(b"row\n")).await {
+        Ok(()) => insert.end().await,
+        Err(error) => Err(error),
+    };
+
+    assert!(matches!(result, Err(Error::Network(_))), "{result:?}");
+    assert_eq!(upload.finish(), UploadStatus::NotStarted);
 }
 
 #[tokio::test]
